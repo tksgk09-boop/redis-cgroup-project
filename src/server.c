@@ -1508,6 +1508,7 @@ void cronUpdateMemoryStats(void) {
     updatePeakMemory();
 
     run_with_period(100) {
+        updateCgroupLimitAndCheckWarning(0);
         /* Sample the RSS and other metrics here since this is a relatively slow call.
          * We must sample the zmalloc_used at the same time we take the rss, otherwise
          * the frag ratio calculate may be off (ratio of two samples at different times) */
@@ -1577,6 +1578,113 @@ void cronUpdateMemoryStats(void) {
  * so in order to throttle execution of things we want to do less frequently
  * a macro is used: run_with_period(milliseconds) { .... }
  */
+
+/* === [Feature 1: Container cgroup Auto-Limit, Dynamic Tracking & Warning] === */
+static unsigned long long parseCgroupLimitFile(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    char buf[128];
+    unsigned long long limit = 0;
+    if (fgets(buf, sizeof(buf), fp) != NULL) {
+        if (strncmp(buf, "max", 3) != 0) {
+            unsigned long long val = strtoull(buf, NULL, 10);
+            /* 1MB 이상 ~ 1TB 이하일 때 유효한 컨테이너 한도로 인정 */
+            if (val >= (1024ULL * 1024ULL) && val <= (1024ULL * 1024ULL * 1024ULL * 1024ULL)) {
+                limit = val;
+            }
+        }
+    }
+    fclose(fp);
+    return limit;
+}
+
+unsigned long long readCgroupMemoryLimit(void) {
+    unsigned long long limit = 0;
+
+    /* 1순위: 테스트/시연용 가상 파일 (/tmp/redis_cgroup_memory.max) */
+    limit = parseCgroupLimitFile("/tmp/redis_cgroup_memory.max");
+    if (limit > 0) return limit;
+
+    /* 2순위: /proc/self/cgroup 을 읽어 현재 프로세스가 속한 정확한 cgroup(systemd-run/Docker) 경로 추적 */
+    FILE *cg = fopen("/proc/self/cgroup", "r");
+    if (cg) {
+        char line[512];
+        while (fgets(line, sizeof(line), cg) != NULL) {
+            char *colon = strchr(line, ':');
+            if (!colon) continue;
+            char * second_colon = strchr(colon + 1, ':');
+            if (!second_colon) continue;
+            char *subpath = second_colon + 1;
+            char *nl = strchr(subpath, '\n');
+            if (nl) *nl = '\0';
+
+            char fullpath[1024];
+            snprintf(fullpath, sizeof(fullpath), "/sys/fs/cgroup%s/memory.max", subpath);
+            limit = parseCgroupLimitFile(fullpath);
+            if (limit > 0) {
+                fclose(cg);
+                return limit;
+            }
+        }
+        fclose(cg);
+    }
+
+    /* 3순위: 컨테이너 루트 cgroup v2 / v1 기본 경로 */
+    limit = parseCgroupLimitFile("/sys/fs/cgroup/memory.max");
+    if (limit > 0) return limit;
+    limit = parseCgroupLimitFile("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+    return limit;
+}
+
+void updateCgroupLimitAndCheckWarning(int is_startup) {
+    unsigned long long new_limit = readCgroupMemoryLimit();
+
+    if (new_limit > 0) {
+        if (is_startup && server.maxmemory == 0) {
+            server.cgroup_memory_limit = new_limit;
+            server.cgroup_auto_maxmemory = 1;
+            server.maxmemory = (new_limit * (unsigned long long)server.cgroup_limit_ratio) / 100ULL;
+            if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION) {
+                server.maxmemory_policy = MAXMEMORY_ALLKEYS_LRU;
+            }
+            serverLog(LL_WARNING,
+                "[CGROUP-AUTO] Container memory limit detected (%llu MB). "
+                "Auto-setting maxmemory to %llu MB (%d%%, policy: allkeys-lru).",
+                new_limit / (1024*1024), server.maxmemory / (1024*1024), server.cgroup_limit_ratio);
+        } else if (!is_startup && server.cgroup_auto_maxmemory && new_limit != server.cgroup_memory_limit) {
+            unsigned long long old_limit = server.cgroup_memory_limit;
+            server.cgroup_memory_limit = new_limit;
+            server.maxmemory = (new_limit * (unsigned long long)server.cgroup_limit_ratio) / 100ULL;
+            server.cgroup_limit_change_count++;
+            serverLog(LL_WARNING,
+                "[CGROUP-CHANGE] Container memory limit changed (%llu MB -> %llu MB)! "
+                "Adjusted maxmemory to %llu MB (%d%%).",
+                old_limit / (1024*1024), new_limit / (1024*1024),
+                server.maxmemory / (1024*1024), server.cgroup_limit_ratio);
+            if (zmalloc_used_memory() > server.maxmemory) {
+                performEvictions();
+            }
+        }
+    }
+
+    if (server.maxmemory > 0) {
+        size_t used = zmalloc_used_memory();
+        double usage_perc = ((double)used / (double)server.maxmemory) * 100.0;
+        if (usage_perc >= (double)server.maxmemory_warn_threshold_perc) {
+            if (!server.maxmemory_warn_active) {
+                server.maxmemory_warn_active = 1;
+                server.maxmemory_warn_count++;
+                serverLog(LL_WARNING,
+                    "[MEMORY-WARNING] Memory usage is approaching maxmemory limit! "
+                    "Current: %.1f%% (%zu MB / %llu MB, threshold: %d%%)",
+                    usage_perc, used / (1024*1024), server.maxmemory / (1024*1024),
+                    server.maxmemory_warn_threshold_perc);
+            }
+        } else if (usage_perc < (double)(server.maxmemory_warn_threshold_perc - 5)) {
+            server.maxmemory_warn_active = 0;
+        }
+    }
+}
 
 int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     int j;
@@ -2425,6 +2533,13 @@ void initServerConfig(void) {
     char *default_bindaddr[CONFIG_DEFAULT_BINDADDR_COUNT] = CONFIG_DEFAULT_BINDADDR;
 
     initConfigValues();
+    server.cgroup_memory_limit = 0;
+    server.cgroup_auto_maxmemory = 0;
+    server.cgroup_limit_ratio = 80;
+    server.cgroup_limit_change_count = 0;
+    server.maxmemory_warn_threshold_perc = 85;
+    server.maxmemory_warn_active = 0;
+    server.maxmemory_warn_count = 0;
     updateCachedTime(1);
     server.cmd_time_snapshot = server.mstime;
     getRandomHexChars(server.runid,CONFIG_RUN_ID_SIZE);
@@ -3259,6 +3374,7 @@ void initServer(void) {
      * no explicit limit in the user provided configuration we set a limit
      * at 3 GB using maxmemory with 'noeviction' policy'. This avoids
      * useless crashes of the Redis instance for out of memory. */
+    updateCgroupLimitAndCheckWarning(1);
     if (server.arch_bits == 32 && server.maxmemory == 0) {
         serverLog(LL_WARNING,"Warning: 32 bit instance detected but no memory limit set. Setting 3 GB maxmemory limit with 'noeviction' policy now.");
         server.maxmemory = 3072LL*(1024*1024); /* 3 GB */
@@ -6861,7 +6977,22 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "used_memory_scripts_human:%s\r\n", used_memory_scripts_hmem,
             "maxmemory:%lld\r\n", server.maxmemory,
             "maxmemory_human:%s\r\n", maxmemory_hmem,
-            "maxmemory_policy:%s\r\n", evict_policy,
+            "maxmemory_policy:%s\r\n"
+            "cgroup_memory_limit:%llu\r\n"
+            "cgroup_memory_limit_human:%.2fM\r\n"
+            "cgroup_auto_maxmemory:%d\r\n"
+            "cgroup_limit_change_count:%lld\r\n"
+            "maxmemory_usage_perc:%.2f%%\r\n"
+            "maxmemory_warning_state:%s\r\n"
+            "maxmemory_warning_count:%lld\r\n",
+            evict_policy,
+            server.cgroup_memory_limit,
+            (double)server.cgroup_memory_limit / (1024.0 * 1024.0),
+            server.cgroup_auto_maxmemory,
+            server.cgroup_limit_change_count,
+            server.maxmemory ? ((double)zmalloc_used_memory() / (double)server.maxmemory * 100.0) : 0.0,
+            server.maxmemory_warn_active ? "WARNING_NEAR_LIMIT" : "NORMAL",
+            server.maxmemory_warn_count,
             "allocator_frag_ratio:%.2f\r\n", mh->allocator_frag,
             "allocator_frag_bytes:%zu\r\n", mh->allocator_frag_bytes,
             "allocator_rss_ratio:%.2f\r\n", mh->allocator_rss,
